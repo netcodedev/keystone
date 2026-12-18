@@ -7,14 +7,14 @@ edition = "2024"
 axum = "0.8.8"
 include_dir = "0.7.4"
 serde = { version = "1.0.228", features = ["derive"] }
-surrealdb = "3.0.0"
+surrealdb = "4.1.1"
 thiserror = "2.0.18"
 tokio = { version = "1.47.1", features = ["full"] }
 tracing = "0.1.41"
 config = "0.15.19"
-surrealdb-types = "3.0.0"
+surrealdb-types = "4.1.1"
 
 [dev-dependencies]
 serde_json = "1.0.149"
-surrealdb = { version = "3.0.0", features = ["kv-mem"] }
+surrealdb = { version = "4.1.1", features = ["kv-mem"] }
 tower = { version = "0.5", features = ["util"] }
