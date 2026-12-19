@@ -5,6 +5,7 @@ use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb_types::Datetime;
+use surrealdb_types::QueryError;
 use surrealdb_types::RecordId;
 use surrealdb_types::SurrealValue;
 use thiserror::Error;
@@ -116,21 +117,7 @@ impl Migrations {
                 // Execute the whole script content. SurrealDB's query method
                 // can handle multi-statement strings.
                 let script = format!("BEGIN;{script_content} CREATE schema_migration SET migration=$migration, applied_at=time::now(); COMMIT; ");
-                let response =
-                    db.query(&script)
-                        .bind(("migration", id.clone()))
-                        .await
-                        .map_err(|e| MigrationError::ScriptFailed {
-                            id: id.clone(),
-                            source: Box::new(e),
-                        })?;
-
-                // Optionally check responses for errors if needed, though query() might error out directly
-                response.check().map_err(|e| MigrationError::ScriptFailed {
-                    id: id.clone(),
-                    source: Box::new(e),
-                })?;
-
+                Self::apply(db, &id, &script).await?;
                 tracing::debug!("Successfully applied migration: {}", id);
             }
 
@@ -153,6 +140,50 @@ impl Migrations {
         let last_applied_id = Self::get_last_applied_migration(db).await?;
         let pending_migrations = self.get_pending_migrations(&last_applied_id)?;
         Ok(!pending_migrations.is_empty())
+    }
+
+    /// How often a migration that loses a write conflict is run again.
+    const CONFLICT_RETRIES: u32 = 5;
+
+    /// Run one migration's transaction, again while it loses a write
+    /// conflict (it then committed nothing). SurrealDB 4 can refuse a
+    /// transaction's COMMIT with a retryable conflict against the
+    /// datastore's own background work, as on a datastore that has just
+    /// started, and leaves the retry to the client.
+    async fn apply(db: &Surreal<Any>, id: &str, script: &str) -> Result<(), MigrationError> {
+        let mut attempt = 0;
+        loop {
+            let mut response = db
+                .query(script)
+                .bind(("migration", id.to_owned()))
+                .await
+                .map_err(|e| MigrationError::ScriptFailed {
+                    id: id.to_owned(),
+                    source: Box::new(e),
+                })?;
+            let mut errors: Vec<(usize, surrealdb::Error)> =
+                response.take_errors().into_iter().collect();
+            if errors.is_empty() {
+                return Ok(());
+            }
+            errors.sort_by_key(|(index, _)| *index);
+            if attempt < Self::CONFLICT_RETRIES && errors.iter().any(|(_, e)| is_write_conflict(e))
+            {
+                attempt += 1;
+                tracing::warn!(
+                    "Migration {} lost a write conflict; running it again ({}/{})",
+                    id,
+                    attempt,
+                    Self::CONFLICT_RETRIES
+                );
+                sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                continue;
+            }
+            return Err(MigrationError::ScriptFailed {
+                id: id.to_owned(),
+                source: Box::new(cause(errors)),
+            });
+        }
     }
 
     fn get_pending_migrations(
@@ -331,6 +362,36 @@ impl Migrations {
     }
 }
 
+/// Whether `e` is a write conflict, after which the transaction can be run
+/// again: typed as one by SurrealDB 3.2 and later, and only told by its text
+/// ("... This transaction can be retried") by 3.1.
+fn is_write_conflict(e: &surrealdb::Error) -> bool {
+    match e.query_details() {
+        Some(QueryError::TransactionConflict) => true,
+        Some(QueryError::NotExecuted) => e.to_string().contains("can be retried"),
+        _ => false,
+    }
+}
+
+/// The error that says why a migration's transaction failed, from its
+/// statements' errors in statement order: the first that is not one of the
+/// generic "not executed" or "cancelled" errors every other statement of a
+/// failed transaction reports, else the first.
+fn cause(errors: Vec<(usize, surrealdb::Error)>) -> surrealdb::Error {
+    let generic = |e: &surrealdb::Error| {
+        matches!(
+            e.query_details(),
+            Some(QueryError::NotExecuted | QueryError::Cancelled)
+        ) && !e.to_string().starts_with("Cannot COMMIT")
+    };
+    let first_specific = errors.iter().position(|(_, e)| !generic(e)).unwrap_or(0);
+    errors
+        .into_iter()
+        .nth(first_specific)
+        .map(|(_, e)| e)
+        .expect("a failed migration has an error")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +504,55 @@ mod tests {
                 assert!(!is_valid_id); // Wrong extension
             }
         }
+    }
+
+    #[test]
+    fn a_write_conflict_is_retried() {
+        assert!(is_write_conflict(&surrealdb::Error::query(
+            "Cannot COMMIT: Transaction conflict: Write conflict, retry the transaction. This transaction can be retried".into(),
+            QueryError::TransactionConflict,
+        )));
+        // 3.1 types it as not executed; only the text tells.
+        assert!(is_write_conflict(&surrealdb::Error::query(
+            "Cannot COMMIT: Transaction conflict: Write conflict. This transaction can be retried"
+                .into(),
+            QueryError::NotExecuted,
+        )));
+        assert!(!is_write_conflict(&surrealdb::Error::query(
+            "The query was not executed due to a failed transaction".into(),
+            QueryError::NotExecuted,
+        )));
+        assert!(!is_write_conflict(&surrealdb::Error::thrown(
+            "This transaction can be retried".into()
+        )));
+    }
+
+    #[test]
+    fn the_cause_is_the_statement_that_failed() {
+        let not_executed = || {
+            surrealdb::Error::query(
+                "The query was not executed due to a failed transaction".into(),
+                QueryError::NotExecuted,
+            )
+        };
+        let thrown = cause(vec![
+            (1, not_executed()),
+            (2, surrealdb::Error::thrown("boom".into())),
+            (3, not_executed()),
+        ]);
+        assert_eq!(thrown.to_string(), "boom");
+        // A failed COMMIT says why where nothing else does.
+        let commit = cause(vec![
+            (1, not_executed()),
+            (
+                2,
+                surrealdb::Error::query(
+                    "Cannot COMMIT: the transaction was aborted".into(),
+                    QueryError::NotExecuted,
+                ),
+            ),
+        ]);
+        assert!(commit.to_string().starts_with("Cannot COMMIT"), "{commit}");
     }
 
     #[test]
